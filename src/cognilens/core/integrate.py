@@ -1,0 +1,622 @@
+"""Section-level page integration for the ``integrate_page`` tool.
+
+The model does not regenerate the page. It emits section-level edit
+instructions in a delimiter format (see ``INTEGRATE_PAGE_TEMPLATE``); this
+module splits the existing page into sections, parses and validates the
+instructions fail-closed, and applies them. Sections no instruction names
+are copied byte for byte.
+
+What the structure guarantees, and what it does not
+---------------------------------------------------
+Structurally guaranteed (pinned by ``tests/unit/test_integrate.py``):
+
+* a section no edit names is byte-identical in ``updated_page``
+  (``test_untouched_sections_are_byte_identical``);
+* a ``replace`` without a ``CONFLICT`` naming the same section is refused
+  (``test_replace_without_conflict_is_refused``).
+
+Not guaranteed: whether a ``replace`` kept the claims inside that section
+the new source did not overturn, and whether an ``append`` that contradicts
+the existing text came with a ``CONFLICT``. Those are meaning, not
+structure; they are asked for in the prompt and measured on the real model.
+To let the caller check, every ``replace`` returns the section's previous
+text as ``before`` in ``edits``.
+
+The citation check (``unsourced_claim``) checks *placement*: every
+paragraph, list item and table data row an edit adds must carry at least one
+``(src: ...)``. It does not judge whether the citation supports the claim.
+
+Every failure raises :class:`IntegratePageError`, a ``ToolError`` whose
+message is ``integrate_page:<code>: <detail>``. There is no success-shaped
+failure value.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+from fastmcp.exceptions import ToolError
+
+from cognilens.config import LLMConfig
+from cognilens.llm.base import ContextWindowExceededError, LLMClient
+from cognilens.prompts.templates import (
+    INTEGRATE_PAGE_EMPTY_NOTE,
+    INTEGRATE_PAGE_SYSTEM_PROMPT,
+    INTEGRATE_PAGE_TEMPLATE,
+)
+
+ERROR_CODES = frozenset(
+    {
+        "invalid_input",
+        "input_too_long",
+        "incomplete",
+        "malformed_output",
+        "invalid_edit",
+        "unknown_source_key",
+        "unsourced_claim",
+        "backend_error",
+    }
+)
+
+# Output budget headroom on top of "existing page + new sources" (design D4).
+BUDGET_HEADROOM_TOKENS = 1024
+TEMPERATURE = 0.2
+
+_KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
+_CITATION_RE = re.compile(r"\(src:([^)]*)\)")
+_CITATION_ITEM_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*)(#[^\s;()#]+)?$")
+_HEADING_RE = re.compile(r"^#{1,6} ")
+_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_EDIT_RE = re.compile(r"^<<<EDIT op=(append|replace|insert_after) id=(S\d+|END)>>>$")
+_CONFLICT_RE = re.compile(r"^<<<CONFLICT section=(S\d+)>>>$")
+_DONE_LINE = "<<<DONE>>>"
+_CONFLICT_FIELDS = ("claim", "existing", "incoming", "source_ref")
+_FIELD_RE = re.compile(r"^([a-z_]+):(.*)$")
+_LIST_ITEM_RE = re.compile(r"^\s*([-*+]|\d+[.)])\s+")
+_HR_RE = re.compile(r"^ {0,3}([-*_])(\s*\1){2,}\s*$")
+_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$")
+
+
+class IntegratePageError(ToolError):
+    """A failed ``integrate_page`` call. Message: ``integrate_page:<code>: <detail>``."""
+
+    def __init__(self, code: str, detail: str) -> None:
+        if code not in ERROR_CODES:  # a typo here must not invent a new code
+            raise ValueError(f"unknown integrate_page error code {code!r}")
+        self.code = code
+        self.detail = detail
+        super().__init__(f"integrate_page:{code}: {detail}")
+
+
+@dataclass
+class Section:
+    id: str
+    text: str
+
+
+@dataclass
+class Edit:
+    op: str
+    target: str
+    body: str
+
+
+@dataclass
+class Conflict:
+    section: str
+    claim: str
+    existing: str
+    incoming: str
+    source_ref: str
+
+    def as_dict(self) -> dict[str, str]:
+        return {
+            "section": self.section,
+            "claim": self.claim,
+            "existing": self.existing,
+            "incoming": self.incoming,
+            "source_ref": self.source_ref,
+        }
+
+
+@dataclass
+class ParsedResponse:
+    edits: list[Edit] = field(default_factory=list)
+    conflicts: list[Conflict] = field(default_factory=list)
+
+
+# --------------------------------------------------------------------------
+# Page structure
+# --------------------------------------------------------------------------
+
+
+def _closes_fence(line: str, fence: str) -> bool:
+    """A bare run of the opening fence character, at least as long, closes it."""
+    m = _FENCE_RE.match(line)
+    return bool(
+        m
+        and m.group(1)[0] == fence[0]
+        and len(m.group(1)) >= len(fence)
+        and line.strip() == m.group(1)
+    )
+
+
+def split_sections(page: str) -> list[Section]:
+    """Split ``page`` at heading lines (``^#{1,6} ``) outside code fences.
+
+    Text before the first heading is ``S0`` (omitted when empty); each
+    heading starts ``S1..Sn``. Concatenating the ``text`` of the result
+    reproduces ``page`` exactly.
+    """
+    if not page:
+        return []
+    chunks: list[list[str]] = [[]]
+    fence: str | None = None
+    for line in page.splitlines(keepends=True):
+        bare = line.rstrip("\r\n")
+        m = _FENCE_RE.match(bare)
+        if fence is None:
+            if m:
+                fence = m.group(1)
+            elif _HEADING_RE.match(bare):
+                chunks.append([])
+        elif _closes_fence(bare, fence):
+            fence = None
+        chunks[-1].append(line)
+    sections: list[Section] = []
+    if chunks[0]:
+        sections.append(Section("S0", "".join(chunks[0])))
+    for i, chunk in enumerate(chunks[1:], start=1):
+        sections.append(Section(f"S{i}", "".join(chunk)))
+    return sections
+
+
+def has_frontmatter(text: str) -> bool:
+    """True when the first line (ignoring a BOM and leading blank lines) is ``---``.
+
+    Used for both the input page and the assembled output. A ``---`` used as a
+    horizontal rule in that position is refused too: the rule is "no leading
+    ``---``", without trying to tell YAML from Markdown.
+    """
+    for line in text.lstrip("﻿").splitlines():
+        if line.strip() == "":
+            continue
+        return line.rstrip("\r\n") == "---"
+    return False
+
+
+def cited_keys(text: str) -> list[str]:
+    """Keys cited by ``(src: ...)`` in ``text``, in order of first appearance.
+
+    Raises ``unknown_source_key`` for a citation item that is not ``key`` or
+    ``key#anchor``.
+    """
+    keys: list[str] = []
+    for m in _CITATION_RE.finditer(text):
+        items = [it.strip() for it in m.group(1).split(";")]
+        if not any(items):
+            raise IntegratePageError("unknown_source_key", f"empty citation {m.group(0)!r}")
+        for item in items:
+            im = _CITATION_ITEM_RE.match(item)
+            if not im:
+                raise IntegratePageError(
+                    "unknown_source_key", f"unparseable citation item {item!r} in {m.group(0)!r}"
+                )
+            if im.group(1) not in keys:
+                keys.append(im.group(1))
+    return keys
+
+
+def uncited_blocks(body: str) -> list[str]:
+    """Blocks in ``body`` that must carry a citation but do not.
+
+    Checked units: a paragraph (consecutive non-blank lines, so wrapping does
+    not matter), a list item (with its continuation lines), a table data row.
+    Not checked: headings, fenced code, table header and separator rows,
+    horizontal rules, blank lines.
+    """
+    lines = body.splitlines()
+    blocks: list[str] = []
+    current: list[str] = []
+    fence: str | None = None
+
+    def flush() -> None:
+        if current:
+            blocks.append("\n".join(current))
+            current.clear()
+
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        m = _FENCE_RE.match(line)
+        if fence is not None:
+            if _closes_fence(line, fence):
+                fence = None
+            i += 1
+            continue
+        if m:
+            flush()
+            fence = m.group(1)
+        elif line.strip() == "" or _HEADING_RE.match(line) or _HR_RE.match(line):
+            flush()
+        elif line.lstrip().startswith("|"):
+            flush()
+            nxt = lines[i + 1] if i + 1 < len(lines) else ""
+            if _TABLE_SEP_RE.match(line):
+                pass  # separator row
+            elif _TABLE_SEP_RE.match(nxt) and nxt.strip():
+                pass  # header row
+            else:
+                blocks.append(line)
+        elif _LIST_ITEM_RE.match(line):
+            flush()
+            current.append(line)
+        else:
+            current.append(line)
+        i += 1
+    flush()
+    return [b for b in blocks if not _CITATION_RE.search(b)]
+
+
+# --------------------------------------------------------------------------
+# Response grammar
+# --------------------------------------------------------------------------
+
+
+def parse_response(content: str) -> ParsedResponse:
+    """Parse the model's response, consuming all of it.
+
+    Grammar::
+
+        response = blank* block* "<<<DONE>>>" blank*
+        block    = EDIT-line body-line* | CONFLICT-line field-line{4}
+
+    Delimiter lines are matched first; any other line beginning with ``<<<``
+    is refused (there is no escape). A missing terminator is ``incomplete``;
+    everything else that does not fit is ``malformed_output``.
+    """
+    lines = content.replace("\r\n", "\n").split("\n")
+    parsed = ParsedResponse()
+    block: tuple[str, Any] | None = None  # ("edit", Edit) | ("conflict", (section, lines))
+    body: list[str] = []
+    done_at: int | None = None
+
+    def close_block() -> None:
+        if block is None:
+            return
+        kind, payload = block
+        if kind == "edit":
+            payload.body = "\n".join(body).strip("\n")
+            parsed.edits.append(payload)
+        else:
+            parsed.conflicts.append(_parse_conflict(payload, body))
+
+    for n, raw in enumerate(lines):
+        line = raw.rstrip()
+        if line.startswith("<<<"):
+            if line == _DONE_LINE:
+                close_block()
+                block = None
+                done_at = n
+                break
+            em = _EDIT_RE.match(line)
+            cm = _CONFLICT_RE.match(line)
+            if not em and not cm:
+                raise IntegratePageError(
+                    "malformed_output", f"line {n + 1}: unknown delimiter {line[:80]!r}"
+                )
+            close_block()
+            body = []
+            if em:
+                block = ("edit", Edit(op=em.group(1), target=em.group(2), body=""))
+            else:
+                assert cm is not None
+                block = ("conflict", cm.group(1))
+            continue
+        if block is None:
+            if line.strip():
+                raise IntegratePageError(
+                    "malformed_output", f"line {n + 1}: text before the first block"
+                )
+            continue
+        body.append(raw.rstrip("\r"))
+
+    if done_at is None:
+        raise IntegratePageError("incomplete", "response has no <<<DONE>>> terminator")
+    trailing = "\n".join(lines[done_at + 1 :])
+    if trailing.strip():
+        raise IntegratePageError("malformed_output", "non-blank text after <<<DONE>>>")
+    return parsed
+
+
+def _parse_conflict(section: str, lines: list[str]) -> Conflict:
+    values: dict[str, str] = {}
+    for line in lines:
+        if not line.strip():
+            continue
+        m = _FIELD_RE.match(line)
+        if not m or m.group(1) not in _CONFLICT_FIELDS:
+            raise IntegratePageError(
+                "malformed_output", f"CONFLICT {section}: unexpected line {line[:80]!r}"
+            )
+        name = m.group(1)
+        if name in values:
+            raise IntegratePageError("malformed_output", f"CONFLICT {section}: duplicate {name}")
+        value = m.group(2).strip()
+        if not value:
+            raise IntegratePageError("malformed_output", f"CONFLICT {section}: empty {name}")
+        values[name] = value
+    missing = [f for f in _CONFLICT_FIELDS if f not in values]
+    if missing:
+        raise IntegratePageError(
+            "malformed_output", f"CONFLICT {section}: missing {', '.join(missing)}"
+        )
+    return Conflict(section=section, **values)
+
+
+# --------------------------------------------------------------------------
+# Validation and assembly
+# --------------------------------------------------------------------------
+
+
+def _join(prefix: str, addition: str) -> str:
+    """``prefix`` unchanged, then ``addition`` as a new block after a blank line."""
+    if not prefix:
+        return addition + "\n"
+    if prefix.endswith("\n\n"):
+        sep = ""
+    elif prefix.endswith("\n"):
+        sep = "\n"
+    else:
+        sep = "\n\n"
+    tail = "\n" if prefix.endswith("\n\n") else ""
+    return prefix + sep + addition + "\n" + tail
+
+
+def _ref_key(ref: str) -> str:
+    m = _CITATION_ITEM_RE.match(ref.strip())
+    if not m:
+        raise IntegratePageError("unknown_source_key", f"unparseable source_ref {ref!r}")
+    return m.group(1)
+
+
+def apply_edits(
+    sections: list[Section],
+    parsed: ParsedResponse,
+    *,
+    known_keys: set[str],
+    source_keys: set[str],
+) -> tuple[str, list[dict[str, Any]], list[str], list[str]]:
+    """Validate ``parsed`` against the page and apply it.
+
+    Returns ``(updated_page, edits, used_sources, conflict_sources)``.
+    Every edit is applied to the *original* section, and an id takes at most
+    one edit, so the order of the instructions does not change the result.
+    """
+    ids = {s.id for s in sections}
+    by_target: dict[str, Edit] = {}
+    for e in parsed.edits:
+        if e.target == "END" and e.op != "insert_after":
+            raise IntegratePageError("invalid_edit", f"op={e.op} cannot target END")
+        if e.target != "END" and e.target not in ids:
+            raise IntegratePageError("invalid_edit", f"op={e.op} targets unknown section {e.target}")
+        if e.target in by_target:
+            raise IntegratePageError(
+                "invalid_edit",
+                f"section {e.target} has more than one edit "
+                f"({by_target[e.target].op}, {e.op})",
+            )
+        if not e.body.strip():
+            raise IntegratePageError("invalid_edit", f"op={e.op} id={e.target} has an empty body")
+        by_target[e.target] = e
+
+    conflict_sections = set()
+    conflict_sources: list[str] = []
+    for c in parsed.conflicts:
+        if c.section not in ids:
+            raise IntegratePageError("invalid_edit", f"CONFLICT names unknown section {c.section}")
+        key = _ref_key(c.source_ref)
+        if key not in source_keys:
+            raise IntegratePageError(
+                "unknown_source_key", f"CONFLICT {c.section} source_ref {c.source_ref!r}"
+            )
+        conflict_sections.add(c.section)
+        if key not in conflict_sources:
+            conflict_sources.append(key)
+
+    citable = known_keys | source_keys
+    used_sources: list[str] = []
+    for e in parsed.edits:
+        if e.op == "replace" and e.target not in conflict_sections:
+            raise IntegratePageError(
+                "invalid_edit", f"replace of {e.target} without a CONFLICT for that section"
+            )
+        for key in cited_keys(e.body):
+            if key not in citable:
+                raise IntegratePageError(
+                    "unknown_source_key", f"op={e.op} id={e.target} cites unknown key {key!r}"
+                )
+            if key in source_keys and key not in used_sources:
+                used_sources.append(key)
+        missing = uncited_blocks(e.body)
+        if missing:
+            raise IntegratePageError(
+                "unsourced_claim",
+                f"op={e.op} id={e.target}: {len(missing)} block(s) without (src: ...), "
+                f"first: {missing[0][:80]!r}",
+            )
+
+    out: list[str] = []
+    edits_out: list[dict[str, Any]] = []
+    for s in sections:
+        edit = by_target.get(s.id)
+        if edit is None:
+            out.append(s.text)
+            continue
+        if edit.op == "replace":
+            trailing_blank = s.text.endswith("\n\n")
+            out.append(edit.body + "\n" + ("\n" if trailing_blank else ""))
+            edits_out.append({"op": "replace", "section": s.id, "before": s.text})
+        elif edit.op == "append":
+            out.append(_join(s.text, edit.body))
+            edits_out.append({"op": "append", "section": s.id})
+        else:  # insert_after
+            out.append(_join(s.text, edit.body))
+            edits_out.append({"op": "insert_after", "section": s.id})
+    page = "".join(out)
+    end = by_target.get("END")
+    if end is not None:
+        page = _join(page, end.body)
+        edits_out.append({"op": "insert_after", "section": "END"})
+
+    if has_frontmatter(page):
+        raise IntegratePageError("invalid_edit", "updated page starts with '---' (frontmatter)")
+    return page, edits_out, used_sources, conflict_sources
+
+
+# --------------------------------------------------------------------------
+# Orchestration
+# --------------------------------------------------------------------------
+
+
+def _render_sections(sections: list[Section]) -> str:
+    if not sections:
+        return "（空。新規作成）"
+    return "\n".join(f"===== {s.id} =====\n{s.text.rstrip()}\n" for s in sections)
+
+
+def _render_sources(sources: list[dict[str, str]]) -> str:
+    return "\n".join(f"----- {s['key']} -----\n{s['content'].rstrip()}\n" for s in sources)
+
+
+def validate_input(
+    existing_page: str,
+    sources: list[dict[str, Any]],
+    topic: str,
+    known_keys: list[str],
+) -> list[dict[str, str]]:
+    """Check the inputs; return ``sources`` normalised to ``[{key, content}]``."""
+    if not topic.strip() or "\n" in topic.strip():
+        raise IntegratePageError("invalid_input", "topic must be one non-empty line")
+    if has_frontmatter(existing_page):
+        raise IntegratePageError(
+            "invalid_input", "existing_page starts with '---'; pass the body without frontmatter"
+        )
+    if not sources:
+        raise IntegratePageError("invalid_input", "sources is empty")
+    norm: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for i, s in enumerate(sources):
+        if not isinstance(s, dict) or set(s) != {"key", "content"}:
+            raise IntegratePageError("invalid_input", f"sources[{i}] must be {{key, content}}")
+        key, content = s["key"], s["content"]
+        if not isinstance(key, str) or not _KEY_RE.match(key):
+            raise IntegratePageError("invalid_input", f"sources[{i}].key {key!r} is not a key")
+        if not isinstance(content, str) or not content.strip():
+            raise IntegratePageError("invalid_input", f"sources[{i}].content is empty")
+        if key in seen:
+            raise IntegratePageError("invalid_input", f"duplicate source key {key!r}")
+        seen.add(key)
+        norm.append({"key": key, "content": content})
+    for k in known_keys:
+        if not isinstance(k, str) or not _KEY_RE.match(k):
+            raise IntegratePageError("invalid_input", f"known_keys entry {k!r} is not a key")
+    overlap = sorted(seen & set(known_keys))
+    if overlap:
+        raise IntegratePageError(
+            "invalid_input", f"keys in both known_keys and sources: {', '.join(overlap)}"
+        )
+    try:
+        existing_cited = cited_keys(existing_page)
+    except IntegratePageError as exc:
+        raise IntegratePageError("invalid_input", f"existing_page: {exc.detail}") from exc
+    stray = [k for k in existing_cited if k not in known_keys]
+    if stray:
+        raise IntegratePageError(
+            "invalid_input", f"existing_page cites keys not in known_keys: {', '.join(stray)}"
+        )
+    return norm
+
+
+async def integrate_page(
+    llm: LLMClient,
+    config: LLMConfig,
+    *,
+    existing_page: str,
+    sources: list[dict[str, Any]],
+    schema: str,
+    topic: str,
+    known_keys: list[str] | None = None,
+) -> dict[str, Any]:
+    """Integrate ``sources`` into ``existing_page``. See the module docstring."""
+    known = list(known_keys or [])
+    norm_sources = validate_input(existing_page, sources, topic, known)
+    sections = split_sections(existing_page)
+    source_keys = [s["key"] for s in norm_sources]
+
+    prompt = INTEGRATE_PAGE_TEMPLATE.format(
+        topic=topic.strip(),
+        schema=schema.strip() or "（指定なし）",
+        sections=_render_sections(sections),
+        known_keys=", ".join(known) or "（なし）",
+        source_keys=", ".join(source_keys),
+        sources=_render_sources(norm_sources),
+        empty_page_note=INTEGRATE_PAGE_EMPTY_NOTE if not sections else "",
+    )
+
+    # Budget (design D4): existing page + new sources + headroom, never a
+    # fraction of the input. The token counts are estimates (cl100k for the
+    # OpenAI client); passing this check does not guarantee the backend
+    # accepts the request, which is why ContextWindowExceededError and any
+    # backend failure below are errors too, never a success.
+    tok_existing = await llm.count_tokens(existing_page)
+    tok_sources = sum([await llm.count_tokens(s["content"]) for s in norm_sources])
+    budget = tok_existing + tok_sources + BUDGET_HEADROOM_TOKENS
+    tok_prompt = await llm.count_tokens(prompt) + await llm.count_tokens(
+        INTEGRATE_PAGE_SYSTEM_PROMPT
+    )
+    limit = config.context_window - config.output_safety_margin
+    if tok_prompt + budget > limit:
+        raise IntegratePageError(
+            "input_too_long",
+            f"prompt {tok_prompt} + output budget {budget} tokens exceeds "
+            f"context_window {config.context_window} - safety_margin "
+            f"{config.output_safety_margin} = {limit} (estimated tokens)",
+        )
+
+    # The model is always the configured one, named explicitly: smart model
+    # selection is not consulted, so integrate_page never changes tier.
+    try:
+        response = await llm.generate(
+            prompt,
+            system_prompt=INTEGRATE_PAGE_SYSTEM_PROMPT,
+            max_tokens=budget,
+            temperature=TEMPERATURE,
+            model=config.model,
+        )
+    except ContextWindowExceededError as exc:
+        raise IntegratePageError("input_too_long", str(exc)) from exc
+    except Exception as exc:  # any backend failure is an error, never a success
+        raise IntegratePageError("backend_error", f"{type(exc).__name__}: {exc}") from exc
+
+    if response.finish_reason != "stop":
+        raise IntegratePageError(
+            "incomplete", f"finish_reason={response.finish_reason!r} (only 'stop' is accepted)"
+        )
+    parsed = parse_response(response.content)
+    updated_page, edits, used_sources, conflict_sources = apply_edits(
+        sections, parsed, known_keys=set(known), source_keys=set(source_keys)
+    )
+    return {
+        "updated_page": updated_page,
+        "conflicts": [c.as_dict() for c in parsed.conflicts],
+        "used_sources": used_sources,
+        "conflict_sources": conflict_sources,
+        "edits": edits,
+        "finish_reason": response.finish_reason,
+        "original_tokens": tok_existing + tok_sources,
+        "output_tokens": await llm.count_tokens(response.content),
+        "model": response.model,
+    }
