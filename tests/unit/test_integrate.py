@@ -409,3 +409,101 @@ async def test_invalid_input(kw: dict[str, Any]) -> None:
     llm = ScriptedLLM()
     await fails("invalid_input", llm, **kw)
     assert llm.calls == []
+
+
+# ---------------------------------------------------------------- PR-gate round 1
+
+
+def test_table_without_outer_pipes_checks_each_data_row() -> None:
+    body = "Name | Value\n--- | ---\nFirst | supported (src: s2)\nSecond | unsupported\n"
+    assert uncited_blocks(body) == ["Second | unsupported"]
+
+
+def test_table_without_outer_pipes_all_rows_cited() -> None:
+    body = "Name | Value\n:--|--:\nFirst | a (src: s2)\nSecond | b (src: s2)\n\nAfter. (src: s2)\n"
+    assert uncited_blocks(body) == []
+
+
+def test_table_with_outer_pipes_checks_each_data_row() -> None:
+    body = "| h1 | h2 |\n|----|----|\n| a | b (src: s2) |\n| c | d |\n"
+    assert uncited_blocks(body) == ["| c | d |"]
+
+
+def test_table_interrupting_paragraph_checks_rows() -> None:
+    body = "Lead text. (src: s2)\nName | Value\n--- | ---\nFirst | x\n"
+    assert uncited_blocks(body) == ["First | x"]
+
+
+async def test_unpiped_table_with_uncited_row_is_unsourced_claim() -> None:
+    body = "Name | Value\n--- | ---\nFirst | supported (src: s2)\nSecond | unsupported"
+    content = f"<<<EDIT op=append id=S1>>>\n{body}\n<<<DONE>>>\n"
+    await fails("unsourced_claim", ScriptedLLM(content))
+
+
+@pytest.mark.parametrize("op", ["append", "replace", "insert_after"])
+async def test_edit_leaving_fence_open_is_refused(op: str) -> None:
+    head = "# Alpha\n\n" if op == "replace" else ""
+    conflict = (
+        "<<<CONFLICT section=S1>>>\nclaim: c\nexisting: e\nincoming: i\nsource_ref: s2\n"
+        if op == "replace"
+        else ""
+    )
+    content = (
+        f"<<<EDIT op={op} id=S1>>>\n{head}Added fact. (src: s2)\n\n```\n{conflict}<<<DONE>>>\n"
+    )
+    err = await fails("invalid_edit", ScriptedLLM(content))
+    assert "code fence open" in err.detail
+
+
+async def test_end_insert_leaving_fence_open_is_refused() -> None:
+    content = "<<<EDIT op=insert_after id=END>>>\n# New\n\nText. (src: s2)\n\n~~~\n<<<DONE>>>\n"
+    await fails("invalid_edit", ScriptedLLM(content))
+
+
+async def test_append_after_section_ending_in_open_fence_is_refused() -> None:
+    page = "# Alpha\n\nA. (src: s1)\n\n# Beta\n\n```\nunclosed code\n"
+    content = "<<<EDIT op=append id=S2>>>\nAdded. (src: s2)\n<<<DONE>>>\n"
+    err = await fails("invalid_edit", ScriptedLLM(content), page=page)
+    assert "inside an open code fence" in err.detail
+
+
+async def test_balanced_fence_in_edit_keeps_next_section_a_heading() -> None:
+    content = (
+        "<<<EDIT op=append id=S1>>>\nAdded fact. (src: s2)\n\n```\ncode\n```\n<<<DONE>>>\n"
+    )
+    out = await run(ScriptedLLM(content))
+    ids = [s.id for s in split_sections(out["updated_page"])]
+    assert ids == ["S0", "S1", "S2"]
+    assert split_sections(out["updated_page"])[2].text == split_sections(PAGE)[2].text
+
+
+class CountFailsLLM(ScriptedLLM):
+    """count_tokens raises on the ``fail_on``-th call (1-based)."""
+
+    def __init__(self, fail_on: int, content: str) -> None:
+        super().__init__(content)
+        self.fail_on = fail_on
+        self.counts = 0
+
+    async def count_tokens(self, text: str) -> int:
+        self.counts += 1
+        if self.counts == self.fail_on:
+            raise RuntimeError("tokenizer down")
+        return len(text) // 4
+
+
+async def test_count_tokens_failure_before_generation_is_backend_error() -> None:
+    llm = CountFailsLLM(1, "<<<EDIT op=append id=S1>>>\nX. (src: s2)\n<<<DONE>>>\n")
+    err = await fails("backend_error", llm)
+    assert "count_tokens" in err.detail
+    assert llm.calls == []
+
+
+async def test_count_tokens_failure_after_generation_is_backend_error() -> None:
+    content = "<<<EDIT op=append id=S1>>>\nX. (src: s2)\n<<<DONE>>>\n"
+    ok = CountFailsLLM(0, content)
+    await run(ok)
+    llm = CountFailsLLM(ok.counts, content)  # fail on the last count: response.content
+    err = await fails("backend_error", llm)
+    assert "count_tokens" in err.detail
+    assert len(llm.calls) == 1

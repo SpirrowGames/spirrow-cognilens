@@ -13,7 +13,11 @@ Structurally guaranteed (pinned by ``tests/unit/test_integrate.py``):
 * a section no edit names is byte-identical in ``updated_page``
   (``test_untouched_sections_are_byte_identical``);
 * a ``replace`` without a ``CONFLICT`` naming the same section is refused
-  (``test_replace_without_conflict_is_refused``).
+  (``test_replace_without_conflict_is_refused``);
+* an edit that would leave a code fence open over the text after it is
+  refused (``test_edit_leaving_fence_open_is_refused``,
+  ``test_end_insert_leaving_fence_open_is_refused``,
+  ``test_append_after_section_ending_in_open_fence_is_refused``).
 
 Not guaranteed: whether a ``replace`` kept the claims inside that section
 the new source did not overturn, and whether an ``append`` that contradicts
@@ -24,11 +28,17 @@ text as ``before`` in ``edits``.
 
 The citation check (``unsourced_claim``) checks *placement*: every
 paragraph, list item and table data row an edit adds must carry at least one
-``(src: ...)``. It does not judge whether the citation supports the claim.
+``(src: ...)``; table rows are checked one by one, with or without outer
+pipes (``test_table_without_outer_pipes_checks_each_data_row``). It does not
+judge whether the citation supports the claim.
 
 Every failure raises :class:`IntegratePageError`, a ``ToolError`` whose
-message is ``integrate_page:<code>: <detail>``. There is no success-shaped
-failure value.
+message is ``integrate_page:<code>: <detail>``; backend failures in
+``generate`` and ``count_tokens`` become ``backend_error``
+(``test_backend_failure_is_backend_error``,
+``test_count_tokens_failure_before_generation_is_backend_error``,
+``test_count_tokens_failure_after_generation_is_backend_error``). There is
+no success-shaped failure value.
 """
 
 from __future__ import annotations
@@ -209,18 +219,31 @@ def cited_keys(text: str) -> list[str]:
     return keys
 
 
+def _is_table_start(lines: list[str], i: int) -> bool:
+    """``lines[i]`` is a table header: it has a ``|`` and the next line is a
+    delimiter row that has one too. Outer pipes are optional (GFM)."""
+    if i + 1 >= len(lines) or "|" not in lines[i]:
+        return False
+    nxt = lines[i + 1]
+    return "|" in nxt and bool(_TABLE_SEP_RE.match(nxt))
+
+
 def uncited_blocks(body: str) -> list[str]:
     """Blocks in ``body`` that must carry a citation but do not.
 
     Checked units: a paragraph (consecutive non-blank lines, so wrapping does
     not matter), a list item (with its continuation lines), a table data row.
-    Not checked: headings, fenced code, table header and separator rows,
-    horizontal rules, blank lines.
+    A table is recognised by its header + delimiter row pair, with or without
+    outer pipes; every following non-blank line up to a blank line, heading
+    or fence is a data row and is checked on its own. A stray line starting
+    with ``|`` is checked on its own too. Not checked: headings, fenced code,
+    table header and delimiter rows, horizontal rules, blank lines.
     """
     lines = body.splitlines()
     blocks: list[str] = []
     current: list[str] = []
     fence: str | None = None
+    in_table = False
 
     def flush() -> None:
         if current:
@@ -236,19 +259,23 @@ def uncited_blocks(body: str) -> list[str]:
                 fence = None
             i += 1
             continue
-        if m:
+        if in_table and (line.strip() == "" or m or _HEADING_RE.match(line)):
+            in_table = False
+        if in_table:
+            blocks.append(line)  # data row
+        elif m:
             flush()
             fence = m.group(1)
         elif line.strip() == "" or _HEADING_RE.match(line) or _HR_RE.match(line):
             flush()
+        elif _is_table_start(lines, i):
+            flush()
+            in_table = True
+            i += 2  # header and delimiter rows are not checked
+            continue
         elif line.lstrip().startswith("|"):
             flush()
-            nxt = lines[i + 1] if i + 1 < len(lines) else ""
-            if _TABLE_SEP_RE.match(line):
-                pass  # separator row
-            elif _TABLE_SEP_RE.match(nxt) and nxt.strip():
-                pass  # header row
-            else:
+            if not _TABLE_SEP_RE.match(line):
                 blocks.append(line)
         elif _LIST_ITEM_RE.match(line):
             flush()
@@ -258,6 +285,20 @@ def uncited_blocks(body: str) -> list[str]:
         i += 1
     flush()
     return [b for b in blocks if not _CITATION_RE.search(b)]
+
+
+def open_fence_at_end(text: str) -> str | None:
+    """The code fence still open at the end of ``text`` (read from outside any
+    fence), or ``None`` when ``text`` ends outside a fence."""
+    fence: str | None = None
+    for line in text.splitlines():
+        if fence is None:
+            m = _FENCE_RE.match(line)
+            if m:
+                fence = m.group(1)
+        elif _closes_fence(line, fence):
+            fence = None
+    return fence
 
 
 # --------------------------------------------------------------------------
@@ -448,6 +489,25 @@ def apply_edits(
                 f"first: {missing[0][:80]!r}",
             )
 
+    # An edit must not move untouched text into or out of a code fence: every
+    # section starts outside a fence (split_sections cuts only there), so each
+    # edit body has to end outside one, and a section (or the page, for END)
+    # that gets text appended after it has to end outside one too.
+    for e in parsed.edits:
+        if open_fence_at_end(e.body) is not None:
+            raise IntegratePageError(
+                "invalid_edit", f"op={e.op} id={e.target} leaves a code fence open"
+            )
+        if e.op != "replace":
+            prefix = "".join(s.text for s in sections) if e.target == "END" else next(
+                s.text for s in sections if s.id == e.target
+            )
+            if open_fence_at_end(prefix) is not None:
+                raise IntegratePageError(
+                    "invalid_edit",
+                    f"op={e.op} id={e.target}: target ends inside an open code fence",
+                )
+
     out: list[str] = []
     edits_out: list[dict[str, Any]] = []
     for s in sections:
@@ -540,6 +600,14 @@ def validate_input(
     return norm
 
 
+async def _count_tokens(llm: LLMClient, text: str) -> int:
+    """``llm.count_tokens`` with a failure turned into ``backend_error``."""
+    try:
+        return await llm.count_tokens(text)
+    except Exception as exc:  # never let a raw backend exception escape
+        raise IntegratePageError("backend_error", f"count_tokens: {type(exc).__name__}: {exc}") from exc
+
+
 async def integrate_page(
     llm: LLMClient,
     config: LLMConfig,
@@ -571,11 +639,11 @@ async def integrate_page(
     # OpenAI client); passing this check does not guarantee the backend
     # accepts the request, which is why ContextWindowExceededError and any
     # backend failure below are errors too, never a success.
-    tok_existing = await llm.count_tokens(existing_page)
-    tok_sources = sum([await llm.count_tokens(s["content"]) for s in norm_sources])
+    tok_existing = await _count_tokens(llm, existing_page)
+    tok_sources = sum([await _count_tokens(llm, s["content"]) for s in norm_sources])
     budget = tok_existing + tok_sources + BUDGET_HEADROOM_TOKENS
-    tok_prompt = await llm.count_tokens(prompt) + await llm.count_tokens(
-        INTEGRATE_PAGE_SYSTEM_PROMPT
+    tok_prompt = await _count_tokens(llm, prompt) + await _count_tokens(
+        llm, INTEGRATE_PAGE_SYSTEM_PROMPT
     )
     limit = config.context_window - config.output_safety_margin
     if tok_prompt + budget > limit:
@@ -609,6 +677,7 @@ async def integrate_page(
     updated_page, edits, used_sources, conflict_sources = apply_edits(
         sections, parsed, known_keys=set(known), source_keys=set(source_keys)
     )
+    output_tokens = await _count_tokens(llm, response.content)
     return {
         "updated_page": updated_page,
         "conflicts": [c.as_dict() for c in parsed.conflicts],
@@ -617,6 +686,6 @@ async def integrate_page(
         "edits": edits,
         "finish_reason": response.finish_reason,
         "original_tokens": tok_existing + tok_sources,
-        "output_tokens": await llm.count_tokens(response.content),
+        "output_tokens": output_tokens,
         "model": response.model,
     }
