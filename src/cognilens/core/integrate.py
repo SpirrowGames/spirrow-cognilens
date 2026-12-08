@@ -234,8 +234,11 @@ def uncited_blocks(body: str) -> list[str]:
     Checked units: a paragraph (consecutive non-blank lines, so wrapping does
     not matter), a list item (with its continuation lines), a table data row.
     A table is recognised by its header + delimiter row pair, with or without
-    outer pipes; every following non-blank line up to a blank line, heading
-    or fence is a data row and is checked on its own. A stray line starting
+    outer pipes; every following line is a data row checked on its own, until
+    a line that starts another block (blank line, heading, fence, horizontal
+    rule, list item or block quote, as in GFM) ends the table; that line is
+    then handled as ordinary content (pinned by tests/unit/test_integrate.py::
+    test_list_after_table_keeps_list_item_citation). A stray line starting
     with ``|`` is checked on its own too. Not checked: headings, fenced code,
     table header and delimiter rows, horizontal rules, blank lines.
     """
@@ -259,8 +262,8 @@ def uncited_blocks(body: str) -> list[str]:
                 fence = None
             i += 1
             continue
-        if in_table and (line.strip() == "" or m or _HEADING_RE.match(line)):
-            in_table = False
+        if in_table and _interrupts_table(line):
+            in_table = False  # the interrupting line is handled normally below
         if in_table:
             blocks.append(line)  # data row
         elif m:
@@ -285,6 +288,18 @@ def uncited_blocks(body: str) -> list[str]:
         i += 1
     flush()
     return [b for b in blocks if not _CITATION_RE.search(b)]
+
+
+def _interrupts_table(line: str) -> bool:
+    """Whether ``line`` starts a block that ends a GFM table."""
+    return bool(
+        line.strip() == ""
+        or _FENCE_RE.match(line)
+        or _HEADING_RE.match(line)
+        or _HR_RE.match(line)
+        or _LIST_ITEM_RE.match(line)
+        or line.lstrip().startswith(">")
+    )
 
 
 def open_fence_at_end(text: str) -> str | None:

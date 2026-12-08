@@ -434,6 +434,43 @@ def test_table_interrupting_paragraph_checks_rows() -> None:
     assert uncited_blocks(body) == ["First | x"]
 
 
+# ---------------------------------------------------------------- PR-gate round 2
+
+
+def test_list_after_table_keeps_list_item_citation() -> None:
+    body = (
+        "Name | Value\n--- | ---\nFirst | supported (src: s2)\n"
+        "- Supported item\n  continuation with its citation (src: s2)\n"
+    )
+    assert uncited_blocks(body) == []
+
+
+def test_list_after_table_uncited_item_is_reported() -> None:
+    body = "Name | Value\n--- | ---\nFirst | a (src: s2)\n- Bare item\n"
+    assert uncited_blocks(body) == ["- Bare item"]
+
+
+@pytest.mark.parametrize("line", ["> quoted", "***", "1. numbered"])
+def test_other_blocks_end_table(line: str) -> None:
+    body = f"Name | Value\n--- | ---\nFirst | a (src: s2)\n{line}\nmore (src: s2)\n"
+    assert uncited_blocks(body) == []
+
+
+def test_heading_after_table_ends_it_and_next_rows_are_paragraph() -> None:
+    body = "A | B\n--- | ---\nx | y (src: s2)\n# H\nplain\nline (src: s2)\n"
+    assert uncited_blocks(body) == []
+
+
+async def test_list_after_table_edit_succeeds() -> None:
+    body = (
+        "Name | Value\n--- | ---\nFirst | supported (src: s2)\n"
+        "- Supported item\n  continuation with its citation (src: s2)"
+    )
+    content = f"<<<EDIT op=append id=S1>>>\n{body}\n<<<DONE>>>\n"
+    result = await run(ScriptedLLM(content))
+    assert "- Supported item" in result["updated_page"]
+
+
 async def test_unpiped_table_with_uncited_row_is_unsourced_claim() -> None:
     body = "Name | Value\n--- | ---\nFirst | supported (src: s2)\nSecond | unsupported"
     content = f"<<<EDIT op=append id=S1>>>\n{body}\n<<<DONE>>>\n"
