@@ -10,6 +10,7 @@ from cognilens.config import get_settings
 from cognilens.tools.compress import compress_context as _compress_context
 from cognilens.tools.diff import summarize_diff as _summarize_diff
 from cognilens.tools.extract import extract_essence as _extract_essence
+from cognilens.tools.integrate import integrate_page as _integrate_page
 from cognilens.tools.progressive import progressive_compress as _progressive_compress
 from cognilens.tools.summarize import summarize as _summarize
 from cognilens.tools.unify import unify_summaries as _unify_summaries
@@ -98,6 +99,25 @@ async def progressive_compress(
     Each stage: {"target_ratio": 0.5, "preserve": ["code", "api"]}.
     """
     return await _progressive_compress(text, stages)
+
+
+@mcp.tool
+async def integrate_page(
+    existing_page: str,
+    sources: list[dict[str, Any]],
+    schema: str,
+    topic: str,
+    known_keys: list[str] | None = None,
+) -> dict[str, Any]:
+    """Integrate new sources into a wiki page body (no frontmatter).
+
+    sources: [{"key": "s2", "content": "..."}]; keys are the page's local source
+    keys and must not overlap known_keys (keys already defined in the page's
+    frontmatter). Untouched sections are copied byte for byte; contradictions
+    are returned in `conflicts`. Every failure is an error
+    `integrate_page:<code>: <detail>`; success means finish_reason == "stop".
+    """
+    return await _integrate_page(existing_page, sources, schema, topic, known_keys)
 
 
 def main() -> None:
