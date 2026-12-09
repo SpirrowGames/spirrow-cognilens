@@ -357,7 +357,7 @@ def _continues_paragraph(inner: list[str]) -> bool:
     line does not, and neither does a fence left open; for a nested quote at
     the end the same test is applied to its content, level by level, without
     recursion. Doubtful cases answer ``False``: the line then ends the quote
-    and is checked as a block of its own, which can only add checks (pinned by
+    and is checked as a block of its own, so it needs a citation of its own (pinned by
     tests/unit/test_integrate.py::test_lazy_line_after_quoted_heading_is_checked_on_its_own
     and test_lazy_line_after_non_paragraph_quote_content_is_checked_on_its_own).
     A literal ``|`` in paragraph text does not end the paragraph (pinned by
