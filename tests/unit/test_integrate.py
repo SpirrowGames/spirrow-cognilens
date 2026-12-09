@@ -544,3 +544,48 @@ async def test_count_tokens_failure_after_generation_is_backend_error() -> None:
     err = await fails("backend_error", llm)
     assert "count_tokens" in err.detail
     assert len(llm.calls) == 1
+
+
+# ---------------------------------------------------------------- PR-gate (#10) round 1
+
+
+def test_blockquote_paragraphs_are_checked_separately() -> None:
+    body = "> Supported paragraph. (src: s2)\n>\n> Unsupported paragraph.\n"
+    assert uncited_blocks(body) == ["Unsupported paragraph."]
+
+
+async def test_blockquote_uncited_paragraph_is_unsourced_claim() -> None:
+    body = "> Supported paragraph. (src: s2)\n>\n> Unsupported paragraph."
+    await fails(
+        "unsourced_claim", ScriptedLLM(f"<<<EDIT op=append id=S1>>>\n{body}\n<<<DONE>>>\n")
+    )
+
+
+def test_blockquote_paragraphs_each_cited() -> None:
+    body = "> First. (src: s2)\n>\n> Second\n> wrapped. (src: s2)\n"
+    assert uncited_blocks(body) == []
+
+
+def test_blockquote_interrupting_paragraph_is_checked_on_its_own() -> None:
+    body = "Lead. (src: s2)\n> Quoted claim.\n"
+    assert uncited_blocks(body) == ["Quoted claim."]
+
+
+def test_blockquote_lazy_continuation_joins_paragraph() -> None:
+    body = "> Quoted claim\ncontinued lazily. (src: s2)\n"
+    assert uncited_blocks(body) == []
+
+
+def test_blockquote_lazy_line_not_after_blank_quote_line() -> None:
+    body = "> Quoted. (src: s2)\n>\nOutside paragraph.\n"
+    assert uncited_blocks(body) == ["Outside paragraph."]
+
+
+def test_nested_blockquote_and_list_inside_quote() -> None:
+    body = "> > Deep. (src: s2)\n> >\n> > Deeper bare.\n> - item (src: s2)\n> - bare item\n"
+    assert uncited_blocks(body) == ["Deeper bare.", "- bare item"]
+
+
+def test_fence_inside_blockquote_is_not_checked_and_does_not_swallow() -> None:
+    body = "> ```\n> code\n> ```\n> After fence bare.\n"
+    assert uncited_blocks(body) == ["After fence bare."]

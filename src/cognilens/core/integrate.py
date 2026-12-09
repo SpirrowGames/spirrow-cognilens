@@ -29,7 +29,9 @@ text as ``before`` in ``edits``.
 The citation check (``unsourced_claim``) checks *placement*: every
 paragraph, list item and table data row an edit adds must carry at least one
 ``(src: ...)``; table rows are checked one by one, with or without outer
-pipes (``test_table_without_outer_pipes_checks_each_data_row``). It does not
+pipes (``test_table_without_outer_pipes_checks_each_data_row``); inside a
+block quote each paragraph is checked on its own
+(``test_blockquote_paragraphs_are_checked_separately``). It does not
 judge whether the citation supports the claim.
 
 Every failure raises :class:`IntegratePageError`, a ``ToolError`` whose
@@ -86,6 +88,7 @@ _CONFLICT_FIELDS = ("claim", "existing", "incoming", "source_ref")
 _FIELD_RE = re.compile(r"^([a-z_]+):(.*)$")
 _LIST_ITEM_RE = re.compile(r"^\s*([-*+]|\d+[.)])\s+")
 _HR_RE = re.compile(r"^ {0,3}([-*_])(\s*\1){2,}\s*$")
+_QUOTE_RE = re.compile(r"^ {0,3}> ?")
 _TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$")
 
 
@@ -239,7 +242,9 @@ def uncited_blocks(body: str) -> list[str]:
     rule, list item or block quote, as in GFM) ends the table; that line is
     then handled as ordinary content (pinned by tests/unit/test_integrate.py::
     test_list_after_table_keeps_list_item_citation). A stray line starting
-    with ``|`` is checked on its own too. Not checked: headings, fenced code,
+    with ``|`` is checked on its own too. A block quote is checked by its
+    content: each paragraph, list item and table row inside it on its own.
+    Not checked: headings, fenced code,
     table header and delimiter rows, horizontal rules, blank lines.
     """
     lines = body.splitlines()
@@ -280,6 +285,11 @@ def uncited_blocks(body: str) -> list[str]:
             flush()
             if not _TABLE_SEP_RE.match(line):
                 blocks.append(line)
+        elif _QUOTE_RE.match(line):
+            flush()
+            inner, i = _collect_quote(lines, i)
+            blocks.extend(uncited_blocks(inner))  # already filtered to uncited
+            continue
         elif _LIST_ITEM_RE.match(line):
             flush()
             current.append(line)
@@ -288,6 +298,54 @@ def uncited_blocks(body: str) -> list[str]:
         i += 1
     flush()
     return [b for b in blocks if not _CITATION_RE.search(b)]
+
+
+def _starts_block(lines: list[str], i: int) -> bool:
+    """Whether ``lines[i]`` starts a block, so it cannot be a lazy
+    continuation of a block-quote paragraph."""
+    line = lines[i]
+    return bool(
+        line.strip() == ""
+        or _FENCE_RE.match(line)
+        or _HEADING_RE.match(line)
+        or _HR_RE.match(line)
+        or _LIST_ITEM_RE.match(line)
+        or _QUOTE_RE.match(line)
+        or line.lstrip().startswith("|")
+        or _is_table_start(lines, i)
+    )
+
+
+def _collect_quote(lines: list[str], i: int) -> tuple[str, int]:
+    """The content of the block quote starting at ``lines[i]`` (one level of
+    ``>`` removed) and the index of the first line after it.
+
+    A line without ``>`` is kept as a lazy continuation only when the quote's
+    last line is paragraph text (not blank, not inside a fence) and the line
+    does not start another block; anything else ends the quote. The content is
+    then checked like an edit body, so each paragraph, list item and table row
+    inside the quote needs its own citation (pinned by tests/unit/
+    test_integrate.py::test_blockquote_paragraphs_are_checked_separately).
+    """
+    inner: list[str] = []
+    last_is_text = False
+    while i < len(lines):
+        line = lines[i]
+        m = _QUOTE_RE.match(line)
+        if m:
+            text = line[m.end():]
+            inner.append(text)
+            last_is_text = text.strip() != ""
+        elif (
+            last_is_text
+            and not _starts_block(lines, i)
+            and open_fence_at_end("\n".join(inner)) is None
+        ):
+            inner.append(line)
+        else:
+            break
+        i += 1
+    return "\n".join(inner), i
 
 
 def _interrupts_table(line: str) -> bool:
