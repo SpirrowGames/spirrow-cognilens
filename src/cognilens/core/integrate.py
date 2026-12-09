@@ -352,13 +352,16 @@ def _continues_paragraph(inner: list[str]) -> bool:
 
     Only a line of plain paragraph or list-item text, outside any fence, keeps
     the paragraph open. A heading, horizontal rule, setext underline, fence
-    line, table row (any line with ``|``), indented (4+ spaces) line or blank
+    line, table row (a line inside a table, or a stray line starting with
+    ``|``, as :func:`_scan_level` reads them), indented (4+ spaces) line or blank
     line does not, and neither does a fence left open; for a nested quote at
     the end the same test is applied to its content, level by level, without
     recursion. Doubtful cases answer ``False``: the line then ends the quote
     and is checked as a block of its own, which can only add checks (pinned by
     tests/unit/test_integrate.py::test_lazy_line_after_quoted_heading_is_checked_on_its_own
     and test_lazy_line_after_non_paragraph_quote_content_is_checked_on_its_own).
+    A literal ``|`` in paragraph text does not end the paragraph (pinned by
+    tests/unit/test_integrate.py::test_lazy_line_continues_quoted_paragraph_with_pipe).
     """
     lines = inner
     while lines:
@@ -381,10 +384,26 @@ def _continues_paragraph(inner: list[str]) -> bool:
             or _HEADING_RE.match(last)
             or _HR_RE.match(last)
             or _SETEXT_RE.match(last)
-            or "|" in last
+            or last.lstrip().startswith("|")
+            or _in_table_at_end(lines)
             or last.expandtabs(4).startswith("    ")
         )
     return False
+
+
+def _in_table_at_end(lines: list[str]) -> bool:
+    """Whether the last of ``lines`` is a table row (header, delimiter or data
+    row) as :func:`_scan_level` reads it.
+
+    Only the trailing run of lines that do not end a table matters: every
+    line just before that run ends any table, so the last line is in a table
+    exactly when a header + delimiter pair starts inside the run. Needs no
+    nested scan, so it adds no recursion.
+    """
+    s = len(lines)
+    while s > 0 and not (_interrupts_table(lines[s - 1]) or _QUOTE_RE.match(lines[s - 1])):
+        s -= 1
+    return any(_is_table_start(lines, k) for k in range(s, len(lines) - 1))
 
 
 def _collect_quote(lines: list[str], i: int) -> tuple[str, int]:
