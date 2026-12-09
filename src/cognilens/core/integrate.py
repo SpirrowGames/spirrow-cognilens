@@ -88,6 +88,7 @@ _CONFLICT_FIELDS = ("claim", "existing", "incoming", "source_ref")
 _FIELD_RE = re.compile(r"^([a-z_]+):(.*)$")
 _LIST_ITEM_RE = re.compile(r"^\s*([-*+]|\d+[.)])\s+")
 _HR_RE = re.compile(r"^ {0,3}([-*_])(\s*\1){2,}\s*$")
+_SETEXT_RE = re.compile(r"^ {0,3}(=+|-+)\s*$")
 _QUOTE_RE = re.compile(r"^ {0,3}> ?")
 _TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$")
 
@@ -246,16 +247,45 @@ def uncited_blocks(body: str) -> list[str]:
     content: each paragraph, list item and table row inside it on its own.
     Not checked: headings, fenced code,
     table header and delimiter rows, horizontal rules, blank lines.
+
+    Nested block quotes are walked with an explicit work list, not by
+    recursion, so nesting depth is bounded only by the input (pinned by
+    tests/unit/test_integrate.py::test_deeply_nested_blockquote_does_not_recurse).
+    Results keep document order.
     """
+    found: list[tuple[tuple[int, ...], str]] = []
+    work: list[tuple[tuple[int, ...], str]] = [((), body)]
+    while work:
+        key, text = work.pop()
+        for n, item in enumerate(_scan_level(text)):
+            if isinstance(item, _Quote):
+                work.append(((*key, n), item.inner))
+            else:
+                found.append(((*key, n), item))
+    found.sort(key=lambda kb: kb[0])
+    return [b for _, b in found if not _CITATION_RE.search(b)]
+
+
+@dataclass
+class _Quote:
+    """The content of one block quote, one level of ``>`` removed."""
+
+    inner: str
+
+
+def _scan_level(body: str) -> list[str | _Quote]:
+    """One level of ``uncited_blocks``: the checkable blocks of ``body`` in
+    order, with each block quote returned as a :class:`_Quote` (its content
+    still to be scanned) instead of being descended into."""
     lines = body.splitlines()
-    blocks: list[str] = []
+    items: list[str | _Quote] = []
     current: list[str] = []
     fence: str | None = None
     in_table = False
 
     def flush() -> None:
         if current:
-            blocks.append("\n".join(current))
+            items.append("\n".join(current))
             current.clear()
 
     i = 0
@@ -270,7 +300,7 @@ def uncited_blocks(body: str) -> list[str]:
         if in_table and _interrupts_table(line):
             in_table = False  # the interrupting line is handled normally below
         if in_table:
-            blocks.append(line)  # data row
+            items.append(line)  # data row
         elif m:
             flush()
             fence = m.group(1)
@@ -284,11 +314,11 @@ def uncited_blocks(body: str) -> list[str]:
         elif line.lstrip().startswith("|"):
             flush()
             if not _TABLE_SEP_RE.match(line):
-                blocks.append(line)
+                items.append(line)
         elif _QUOTE_RE.match(line):
             flush()
             inner, i = _collect_quote(lines, i)
-            blocks.extend(uncited_blocks(inner))  # already filtered to uncited
+            items.append(_Quote(inner))
             continue
         elif _LIST_ITEM_RE.match(line):
             flush()
@@ -297,7 +327,7 @@ def uncited_blocks(body: str) -> list[str]:
             current.append(line)
         i += 1
     flush()
-    return [b for b in blocks if not _CITATION_RE.search(b)]
+    return items
 
 
 def _starts_block(lines: list[str], i: int) -> bool:
@@ -316,31 +346,65 @@ def _starts_block(lines: list[str], i: int) -> bool:
     )
 
 
+def _continues_paragraph(inner: list[str]) -> bool:
+    """Whether a lazy (``>``-less) line after the quote content ``inner`` would
+    continue an open paragraph, as GFM requires for a lazy continuation.
+
+    Only a line of plain paragraph or list-item text, outside any fence, keeps
+    the paragraph open. A heading, horizontal rule, setext underline, fence
+    line, table row (any line with ``|``), indented (4+ spaces) line or blank
+    line does not, and neither does a fence left open; for a nested quote at
+    the end the same test is applied to its content, level by level, without
+    recursion. Doubtful cases answer ``False``: the line then ends the quote
+    and is checked as a block of its own, which can only add checks (pinned by
+    tests/unit/test_integrate.py::test_lazy_line_after_quoted_heading_is_checked_on_its_own
+    and test_lazy_line_after_non_paragraph_quote_content_is_checked_on_its_own).
+    """
+    lines = inner
+    while lines:
+        if open_fence_at_end("\n".join(lines)) is not None:
+            return False
+        last = lines[-1]
+        m = _QUOTE_RE.match(last)
+        if m:
+            # Content of the nested quote at the end: the trailing run of
+            # ``>`` lines. A lazy line before that run was only accepted with
+            # no fence open, so nothing before it can still be open.
+            j = len(lines)
+            while j > 0 and _QUOTE_RE.match(lines[j - 1]):
+                j -= 1
+            lines = [ln[q.end():] for ln in lines[j:] if (q := _QUOTE_RE.match(ln))]
+            continue
+        return not (
+            last.strip() == ""
+            or _FENCE_RE.match(last)
+            or _HEADING_RE.match(last)
+            or _HR_RE.match(last)
+            or _SETEXT_RE.match(last)
+            or "|" in last
+            or last.expandtabs(4).startswith("    ")
+        )
+    return False
+
+
 def _collect_quote(lines: list[str], i: int) -> tuple[str, int]:
     """The content of the block quote starting at ``lines[i]`` (one level of
     ``>`` removed) and the index of the first line after it.
 
-    A line without ``>`` is kept as a lazy continuation only when the quote's
-    last line is paragraph text (not blank, not inside a fence) and the line
-    does not start another block; anything else ends the quote. The content is
-    then checked like an edit body, so each paragraph, list item and table row
-    inside the quote needs its own citation (pinned by tests/unit/
-    test_integrate.py::test_blockquote_paragraphs_are_checked_separately).
+    A line without ``>`` is kept as a lazy continuation only when it does not
+    start another block and the quote's content so far ends in an open
+    paragraph (:func:`_continues_paragraph`); anything else ends the quote.
+    The content is then checked like an edit body, so each paragraph, list
+    item and table row inside the quote needs its own citation (pinned by
+    tests/unit/test_integrate.py::test_blockquote_paragraphs_are_checked_separately).
     """
     inner: list[str] = []
-    last_is_text = False
     while i < len(lines):
         line = lines[i]
         m = _QUOTE_RE.match(line)
         if m:
-            text = line[m.end():]
-            inner.append(text)
-            last_is_text = text.strip() != ""
-        elif (
-            last_is_text
-            and not _starts_block(lines, i)
-            and open_fence_at_end("\n".join(inner)) is None
-        ):
+            inner.append(line[m.end():])
+        elif not _starts_block(lines, i) and _continues_paragraph(inner):
             inner.append(line)
         else:
             break

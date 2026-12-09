@@ -589,3 +589,54 @@ def test_nested_blockquote_and_list_inside_quote() -> None:
 def test_fence_inside_blockquote_is_not_checked_and_does_not_swallow() -> None:
     body = "> ```\n> code\n> ```\n> After fence bare.\n"
     assert uncited_blocks(body) == ["After fence bare."]
+
+
+# ---------------------------------------------------------------- PR-gate (#11) round 1
+
+
+def test_lazy_line_after_quoted_heading_is_checked_on_its_own() -> None:
+    body = "> # Heading\nUnsupported outside claim.\n> Supported quoted claim. (src: s2)\n"
+    assert uncited_blocks(body) == ["Unsupported outside claim."]
+
+
+async def test_lazy_line_after_quoted_heading_is_unsourced_claim() -> None:
+    body = "> # Heading\nUnsupported outside claim.\n> Supported quoted claim. (src: s2)"
+    await fails(
+        "unsourced_claim", ScriptedLLM(f"<<<EDIT op=append id=S1>>>\n{body}\n<<<DONE>>>\n")
+    )
+
+
+@pytest.mark.parametrize(
+    "quoted",
+    [
+        "> ***",  # horizontal rule
+        "> ```\n> code\n> ```",  # closed fence
+        "> Title (src: s2)\n> ===",  # setext heading
+        "> | a | b |\n> |---|---|\n> | c (src: s2) | d (src: s2) |",  # table row
+        ">     indented code (src: s2)",  # indented code (itself checked as text)
+        "> > # Nested heading",  # heading inside a nested quote
+    ],
+)
+def test_lazy_line_after_non_paragraph_quote_content_is_checked_on_its_own(quoted: str) -> None:
+    body = f"{quoted}\nUnsupported outside claim.\n> Supported quoted claim. (src: s2)\n"
+    assert uncited_blocks(body) == ["Unsupported outside claim."]
+
+
+def test_lazy_line_continues_nested_quote_paragraph() -> None:
+    body = "> > Nested claim\ncontinued lazily. (src: s2)\n"
+    assert uncited_blocks(body) == []
+
+
+def test_lazy_line_continues_quoted_list_item() -> None:
+    body = "> - item\ncontinued lazily. (src: s2)\n"
+    assert uncited_blocks(body) == []
+
+
+def test_deeply_nested_blockquote_does_not_recurse() -> None:
+    assert uncited_blocks("> " * 2000 + "Claim. (src: s2)") == []
+    assert uncited_blocks("> " * 2000 + "Claim.") == ["Claim."]
+
+
+def test_nested_quote_results_keep_document_order() -> None:
+    body = "First.\n\n> > Second.\n>\n> Third.\n\nFourth.\n"
+    assert uncited_blocks(body) == ["First.", "Second.", "Third.", "Fourth."]
