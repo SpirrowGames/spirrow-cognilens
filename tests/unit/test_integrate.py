@@ -544,3 +544,135 @@ async def test_count_tokens_failure_after_generation_is_backend_error() -> None:
     err = await fails("backend_error", llm)
     assert "count_tokens" in err.detail
     assert len(llm.calls) == 1
+
+
+# ---------------------------------------------------------------- PR-gate (#10) round 1
+
+
+def test_blockquote_paragraphs_are_checked_separately() -> None:
+    body = "> Supported paragraph. (src: s2)\n>\n> Unsupported paragraph.\n"
+    assert uncited_blocks(body) == ["Unsupported paragraph."]
+
+
+async def test_blockquote_uncited_paragraph_is_unsourced_claim() -> None:
+    body = "> Supported paragraph. (src: s2)\n>\n> Unsupported paragraph."
+    await fails(
+        "unsourced_claim", ScriptedLLM(f"<<<EDIT op=append id=S1>>>\n{body}\n<<<DONE>>>\n")
+    )
+
+
+def test_blockquote_paragraphs_each_cited() -> None:
+    body = "> First. (src: s2)\n>\n> Second\n> wrapped. (src: s2)\n"
+    assert uncited_blocks(body) == []
+
+
+def test_blockquote_interrupting_paragraph_is_checked_on_its_own() -> None:
+    body = "Lead. (src: s2)\n> Quoted claim.\n"
+    assert uncited_blocks(body) == ["Quoted claim."]
+
+
+def test_blockquote_lazy_continuation_joins_paragraph() -> None:
+    body = "> Quoted claim\ncontinued lazily. (src: s2)\n"
+    assert uncited_blocks(body) == []
+
+
+def test_blockquote_lazy_line_not_after_blank_quote_line() -> None:
+    body = "> Quoted. (src: s2)\n>\nOutside paragraph.\n"
+    assert uncited_blocks(body) == ["Outside paragraph."]
+
+
+def test_nested_blockquote_and_list_inside_quote() -> None:
+    body = "> > Deep. (src: s2)\n> >\n> > Deeper bare.\n> - item (src: s2)\n> - bare item\n"
+    assert uncited_blocks(body) == ["Deeper bare.", "- bare item"]
+
+
+def test_fence_inside_blockquote_is_not_checked_and_does_not_swallow() -> None:
+    body = "> ```\n> code\n> ```\n> After fence bare.\n"
+    assert uncited_blocks(body) == ["After fence bare."]
+
+
+# ---------------------------------------------------------------- PR-gate (#11) round 1
+
+
+def test_lazy_line_after_quoted_heading_is_checked_on_its_own() -> None:
+    body = "> # Heading\nUnsupported outside claim.\n> Supported quoted claim. (src: s2)\n"
+    assert uncited_blocks(body) == ["Unsupported outside claim."]
+
+
+async def test_lazy_line_after_quoted_heading_is_unsourced_claim() -> None:
+    body = "> # Heading\nUnsupported outside claim.\n> Supported quoted claim. (src: s2)"
+    await fails(
+        "unsourced_claim", ScriptedLLM(f"<<<EDIT op=append id=S1>>>\n{body}\n<<<DONE>>>\n")
+    )
+
+
+@pytest.mark.parametrize(
+    "quoted",
+    [
+        "> ***",  # horizontal rule
+        "> ```\n> code\n> ```",  # closed fence
+        "> Title (src: s2)\n> ===",  # setext heading
+        "> | a | b |\n> |---|---|\n> | c (src: s2) | d (src: s2) |",  # table row
+        ">     indented code (src: s2)",  # indented code (itself checked as text)
+        "> > # Nested heading",  # heading inside a nested quote
+    ],
+)
+def test_lazy_line_after_non_paragraph_quote_content_is_checked_on_its_own(quoted: str) -> None:
+    body = f"{quoted}\nUnsupported outside claim.\n> Supported quoted claim. (src: s2)\n"
+    assert uncited_blocks(body) == ["Unsupported outside claim."]
+
+
+def test_lazy_line_continues_nested_quote_paragraph() -> None:
+    body = "> > Nested claim\ncontinued lazily. (src: s2)\n"
+    assert uncited_blocks(body) == []
+
+
+def test_lazy_line_continues_quoted_list_item() -> None:
+    body = "> - item\ncontinued lazily. (src: s2)\n"
+    assert uncited_blocks(body) == []
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "> Compare A | B\ncontinued explanation. (src: s2)\n",  # gate round 2 example
+        "> > Compare A | B\ncontinued explanation. (src: s2)\n",  # nested quote
+        "> - item A | B\ncontinued explanation. (src: s2)\n",  # list item
+        # a table that a blank line closed does not keep a later paragraph in table context
+        (
+            "> | a | b |\n> |---|---|\n> | c (src: s2) | d (src: s2) |\n>\n> Compare A | B\n"
+            "continued explanation. (src: s2)\n"
+        ),
+    ],
+)
+def test_lazy_line_continues_quoted_paragraph_with_pipe(body: str) -> None:
+    assert uncited_blocks(body) == []
+
+
+@pytest.mark.parametrize(
+    "quoted",
+    [
+        "> a | b\n> ---|---",  # header + delimiter without outer pipes
+        "> a | b\n> ---|---\n> c (src: s2) | d",  # data row without outer pipes
+        "> Intro. (src: s2)\n> a | b\n> ---|---\n> c (src: s2) | d",  # table after paragraph
+    ],
+)
+def test_lazy_line_after_quoted_table_without_outer_pipes_is_checked(quoted: str) -> None:
+    body = f"{quoted}\nUnsupported outside claim.\n> Supported quoted claim. (src: s2)\n"
+    assert uncited_blocks(body) == ["Unsupported outside claim."]
+
+
+async def test_quoted_paragraph_with_pipe_and_lazy_continuation_is_accepted() -> None:
+    body = "> Compare A | B\ncontinued explanation. (src: s2)"
+    r = await run(ScriptedLLM(f"<<<EDIT op=append id=S1>>>\n{body}\n<<<DONE>>>\n"))
+    assert body in r["updated_page"]
+
+
+def test_deeply_nested_blockquote_does_not_recurse() -> None:
+    assert uncited_blocks("> " * 2000 + "Claim. (src: s2)") == []
+    assert uncited_blocks("> " * 2000 + "Claim.") == ["Claim."]
+
+
+def test_nested_quote_results_keep_document_order() -> None:
+    body = "First.\n\n> > Second.\n>\n> Third.\n\nFourth.\n"
+    assert uncited_blocks(body) == ["First.", "Second.", "Third.", "Fourth."]
