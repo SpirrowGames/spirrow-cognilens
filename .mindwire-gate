@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Green predicate for spirrow-cognilens, run by the autonomous loop's
+# implementer as `bash .mindwire-gate`. Exit 0 = green.
+# Origin: thread spirrow-cognilens/T-cognilens-onboarding-gaps (design msg-022,
+# revised msg-024 / msg-026 / msg-028).
+#
+# What it checks: exactly the three checks .github/workflows/ci.yml (job
+# `test`) judges a pull request by -- pytest, ruff, mypy -- with the same
+# arguments, and nothing CI does not check. A gate may not be stricter than
+# the bar this repository applies to itself.
+#
+# All three always run, and the gate fails if any one failed. That is what
+# `if: always()` on the ruff and mypy steps in ci.yml means: a red result
+# should name every broken check, not only the first.
+#
+# Left out on purpose:
+#   * `--cov=cognilens --cov-report=xml` and the codecov upload. Coverage
+#     only feeds codecov, which runs with `fail_ci_if_error: false` and has
+#     no threshold in pyproject.toml, so it never decides red/green. The xml
+#     report would also land as an untracked coverage.xml in the shared clone
+#     (.gitignore lists .coverage, not coverage.xml).
+#   * The Python 3.11 / 3.12 matrix. That is CI's runner layout; the loop
+#     host runs one interpreter.
+#
+# Environment: a dedicated, git-ignored venv (.venv-gate) into which the
+# package is installed with `pip install -e ".[dev]"`, as CI does. Not
+# `uv run --locked`: uv.lock is out of date with pyproject.toml (`uv lock
+# --check` fails on develop 778d7d0, 2026-12-09), and CI does not read
+# uv.lock either -- it resolves from pyproject, where ruff and mypy are
+# pinned. A separate venv keeps the gate off whatever interpreter the caller
+# happens to have active.
+#
+# Green here does not replace GitHub CI: the PR is still judged by CI.
+set -uo pipefail
+cd "$(dirname "$0")"
+
+venv=.venv-gate
+if [ ! -d "$venv" ]; then
+  uv venv --quiet "$venv" || exit 2
+fi
+if [ -x "$venv/Scripts/python.exe" ]; then
+  py="$venv/Scripts/python.exe"
+else
+  py="$venv/bin/python"
+fi
+uv pip install --quiet --python "$py" -e ".[dev]" || exit 2
+
+failed=()
+"$py" -m pytest tests/ -v || failed+=(pytest)
+"$py" -m ruff check src/ tests/ || failed+=(ruff)
+"$py" -m mypy src/ --ignore-missing-imports || failed+=(mypy)
+
+if [ ${#failed[@]} -ne 0 ]; then
+  echo "mindwire-gate: RED (${failed[*]})" >&2
+  exit 1
+fi
+echo "mindwire-gate: GREEN"
