@@ -622,6 +622,43 @@ def test_lazy_line_after_non_paragraph_quote_content_is_checked_on_its_own(quote
     assert uncited_blocks(body) == ["Unsupported outside claim."]
 
 
+@pytest.mark.parametrize(
+    "quoted",
+    [
+        ">   # Heading (src: s2)",  # the gate's example: 2 spaces after "> "
+        "> #\tTab heading (src: s2)",  # tab after the hashes
+        "> #",  # empty heading
+        "> >    ### Nested indented heading (src: s2)",  # 3 spaces, nested quote
+    ],
+)
+def test_lazy_line_after_indented_quoted_heading_is_checked_on_its_own(quoted: str) -> None:
+    body = f"{quoted}\nUnsupported outside claim.\n> Supported quoted claim. (src: s2)\n"
+    assert uncited_blocks(body) == ["Unsupported outside claim."]
+
+
+async def test_lazy_line_after_indented_quoted_heading_is_unsourced_claim() -> None:
+    body = ">   # Heading (src: s2)\nUnsupported outside claim.\n> Supported quoted claim. (src: s2)"
+    await fails(
+        "unsourced_claim", ScriptedLLM(f"<<<EDIT op=append id=S1>>>\n{body}\n<<<DONE>>>\n")
+    )
+
+
+def test_line_after_indented_heading_is_checked_on_its_own() -> None:
+    body = "   # Heading (src: s2)\nUnsupported claim.\n"
+    assert uncited_blocks(body) == ["Unsupported claim."]
+
+
+def test_four_space_hash_line_is_still_paragraph_text() -> None:
+    # 4+ spaces is indented code / paragraph continuation, not a heading
+    body = "Claim\n    # not a heading (src: s2)\n"
+    assert uncited_blocks(body) == []
+
+
+def test_hashes_without_space_are_paragraph_text() -> None:
+    body = "> #hashtag claim\ncontinued lazily. (src: s2)\n"
+    assert uncited_blocks(body) == []
+
+
 def test_lazy_line_continues_nested_quote_paragraph() -> None:
     body = "> > Nested claim\ncontinued lazily. (src: s2)\n"
     assert uncited_blocks(body) == []

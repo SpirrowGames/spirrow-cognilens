@@ -80,6 +80,10 @@ _KEY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
 _CITATION_RE = re.compile(r"\(src:([^)]*)\)")
 _CITATION_ITEM_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*)(#[^\s;()#]+)?$")
 _HEADING_RE = re.compile(r"^#{1,6} ")
+# An ATX heading as Markdown reads it (up to 3 leading spaces, then 1-6 ``#``
+# and a space, tab or end of line). Used by the citation block checks;
+# page sectioning keeps the stricter ``_HEADING_RE``.
+_ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
 _FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _EDIT_RE = re.compile(r"^<<<EDIT op=(append|replace|insert_after) id=(S\d+|END)>>>$")
 _CONFLICT_RE = re.compile(r"^<<<CONFLICT section=(S\d+)>>>$")
@@ -245,8 +249,10 @@ def uncited_blocks(body: str) -> list[str]:
     test_list_after_table_keeps_list_item_citation). A stray line starting
     with ``|`` is checked on its own too. A block quote is checked by its
     content: each paragraph, list item and table row inside it on its own.
-    Not checked: headings, fenced code,
-    table header and delimiter rows, horizontal rules, blank lines.
+    Not checked: headings (ATX headings with up to 3 leading spaces, so a
+    line after one is a block of its own: pinned by tests/unit/
+    test_integrate.py::test_line_after_indented_heading_is_checked_on_its_own),
+    fenced code, table header and delimiter rows, horizontal rules, blank lines.
 
     Nested block quotes are walked with an explicit work list, not by
     recursion, so nesting depth is bounded only by the input (pinned by
@@ -304,7 +310,7 @@ def _scan_level(body: str) -> list[str | _Quote]:
         elif m:
             flush()
             fence = m.group(1)
-        elif line.strip() == "" or _HEADING_RE.match(line) or _HR_RE.match(line):
+        elif line.strip() == "" or _ATX_HEADING_RE.match(line) or _HR_RE.match(line):
             flush()
         elif _is_table_start(lines, i):
             flush()
@@ -337,7 +343,7 @@ def _starts_block(lines: list[str], i: int) -> bool:
     return bool(
         line.strip() == ""
         or _FENCE_RE.match(line)
-        or _HEADING_RE.match(line)
+        or _ATX_HEADING_RE.match(line)
         or _HR_RE.match(line)
         or _LIST_ITEM_RE.match(line)
         or _QUOTE_RE.match(line)
@@ -381,7 +387,7 @@ def _continues_paragraph(inner: list[str]) -> bool:
         return not (
             last.strip() == ""
             or _FENCE_RE.match(last)
-            or _HEADING_RE.match(last)
+            or _ATX_HEADING_RE.match(last)
             or _HR_RE.match(last)
             or _SETEXT_RE.match(last)
             or last.lstrip().startswith("|")
@@ -436,7 +442,7 @@ def _interrupts_table(line: str) -> bool:
     return bool(
         line.strip() == ""
         or _FENCE_RE.match(line)
-        or _HEADING_RE.match(line)
+        or _ATX_HEADING_RE.match(line)
         or _HR_RE.match(line)
         or _LIST_ITEM_RE.match(line)
         or line.lstrip().startswith(">")
