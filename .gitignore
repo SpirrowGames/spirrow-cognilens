@@ -23,6 +23,8 @@ wheels/
 # Virtual environments
 .env
 .venv
+# .mindwire-gate installs into its own venv (see that file)
+.venv-gate/
 env/
 venv/
 ENV/
